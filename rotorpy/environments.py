@@ -451,9 +451,12 @@ class EnvironmentBatch:
         verbose: bool = False,
         fname: Optional[str] = None,
         print_fps: bool = False,
+        check_drone_collisions: bool = False,
+        drone_collision_radius: Optional[float] = None,
     ):
         """
-        Run batched simulator.
+        Run batched simulator. Optional drone collisions use equal-radius spheres
+        and stop both vehicles on contact; None radius uses safety_margin.
         """
         if self.initial_states is None:
             raise RuntimeError("EnvironmentBatch.run(): call set_init(...) before run().")
@@ -494,6 +497,8 @@ class EnvironmentBatch:
             terminate=terminate,
             start_times=start_times,
             print_fps=print_fps,
+            check_drone_collisions=check_drone_collisions,
+            drone_collision_radius=drone_collision_radius,
         )
 
         if verbose:

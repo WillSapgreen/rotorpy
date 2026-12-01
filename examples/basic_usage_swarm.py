@@ -1,12 +1,15 @@
 """
 basic_usage_swarm.py
-Test script for DOOT coordinator with RotorPy swarm simulation.
+Run a single-vehicle trajectory or DOOT swarm from common/doot/cbf YAML sections.
+Existing CLI arguments override YAML settings. MPC is not integrated here.
 """
 
 
 import os
 import csv
 import argparse
+from pathlib import Path
+from swarm_configuration import load_config, validate_config, neighbor_count
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
@@ -404,7 +407,8 @@ def save_agent_csv(agent_result, csv_path):
                         v[step, 0], v[step, 1], v[step, 2]])
 
 
-def save_swarm_animation(results, output_folder, output_name, world, target_positions_xy=None):
+def save_swarm_animation(results, output_folder, output_name, world, target_positions_xy=None,
+                         animate_wind=False):
     """
     Save a quadrotor-mesh animation (via animate.py) for all agents to the output folder.
     Filename: <output_name>_animation.mp4
@@ -460,7 +464,7 @@ def save_swarm_animation(results, output_folder, output_name, world, target_posi
         X,
         rot,
         W,
-        animate_wind=False,
+        animate_wind=animate_wind,
         world=world,
         filename=animation_filename,
         save_dir=output_folder,
@@ -469,7 +473,7 @@ def save_swarm_animation(results, output_folder, output_name, world, target_posi
     )
 
 
-def save_per_agent_outputs(results, world, output_folder, num_vehicles, output_name):
+def save_per_agent_outputs(results, world, output_folder, num_vehicles, output_name, plot=True):
     """
     For each agent i:
       - Create output_folder/<i:03d>/
@@ -502,16 +506,17 @@ def save_per_agent_outputs(results, world, output_folder, num_vehicles, output_n
 
         # --- Plots ---
         fname_prefix = f"{i:03d}"
-        plotter = Plotter(agent_result, world)
-        plotter.plot_results(
-            plot_mocap=True,
-            plot_estimator=True,
-            plot_imu=True,
-            fname=fname_prefix,
-            save_dir=agent_dir,
-            show=False,
-        )
-        plt.close("all")
+        if plot:
+            plotter = Plotter(agent_result, world)
+            plotter.plot_results(
+                plot_mocap=True,
+                plot_estimator=True,
+                plot_imu=True,
+                fname=fname_prefix,
+                save_dir=agent_dir,
+                show=False,
+            )
+            plt.close("all")
 
         # --- Per-agent CSV ---
         agent_csv_path = os.path.join(agent_dir, fname_prefix + ".csv")
@@ -521,10 +526,16 @@ def save_per_agent_outputs(results, world, output_folder, num_vehicles, output_n
             print(f"[per-agent] {i + 1}/{num_vehicles} agents done")
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="DOOT swarm simulation (2D) with GMM targets"
+        description="Single-vehicle or DOOT swarm simulation configured by YAML"
     )
+
+    parser.add_argument("--config", help="YAML file with common, doot and cbf sections")
+    parser.add_argument("--check-drone-collisions", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable drone-to-drone sphere collision checks")
+    parser.add_argument("--drone-collision-radius", type=float,
+                        help="Per-drone collision radius in metres")
 
     parser.add_argument("--num-vehicles", type=int, default=50,
                         help="Number of vehicles in the swarm (max 500)")
@@ -569,7 +580,7 @@ def parse_args():
                         help="Force CPU even if CUDA is available")
 
     # --- CBF options ---
-    parser.add_argument("--use-cbf", action="store_true",
+    parser.add_argument("--use-cbf", action=argparse.BooleanOptionalAction,
                         help="Enable density-based Control Barrier Function (B-CBF)")
 
     parser.add_argument("--cbf-kde-bandwidth", type=float, default=0.3,
@@ -587,7 +598,124 @@ def parse_args():
     parser.add_argument("--cbf-density-lower-gain", type=float, default=1000.0,
                         help="CBF gain for lower density constraint (default: 1000.0)")
 
-    return parser.parse_args()
+    # Load YAML first, then let explicitly supplied CLI arguments override it.
+    preliminary, _ = parser.parse_known_args(argv)
+    try:
+        config = load_config(preliminary.config)
+        common_cli = (
+            "num_vehicles", "num_samples", "num_gmm_components", "t_final",
+            "output_name", "output_folder", "elev", "azim", "no_3d_video",
+            "no_animation", "no_per_agent_plots", "headless", "use_cpu",
+            "check_drone_collisions", "drone_collision_radius",
+        )
+        cli_defaults = {key: config["common"][key] for key in common_cli}
+        cbf_cli = ("kde_bandwidth", "density_upper_bound", "density_lower_bound",
+                   "density_upper_gain", "density_lower_gain")
+        cli_defaults.update({"cbf_" + key: config["cbf"][key] for key in cbf_cli})
+        cli_defaults["use_cbf"] = config["cbf"]["enabled"]
+        parser.set_defaults(**cli_defaults)
+        args = parser.parse_args(argv)
+        config["common"].update({key: getattr(args, key) for key in common_cli})
+        config["cbf"].update({key: getattr(args, "cbf_" + key) for key in cbf_cli})
+        config["cbf"]["enabled"] = args.use_cbf
+        # Relative CLI output paths use the caller's directory.
+        if config["common"]["output_folder"] is not None:
+            config["common"]["output_folder"] = str(Path(config["common"]["output_folder"]).expanduser().resolve())
+        args.settings = validate_config(config)
+        if args.use_cbf:
+            CbfConfig(**{k: v for k, v in config["cbf"].items() if k != "enabled"})
+    except (ValueError, TypeError, OSError) as exc:
+        parser.error(str(exc))
+    return args
+
+
+def imu_parameters(noise_density, device=None):
+    values = {"initial_bias": np.zeros(3), "noise_density": np.asarray(noise_density),
+              "random_walk": np.zeros(3)}
+    if device is not None:
+        return {k: torch.as_tensor(v, device=device, dtype=torch.float64) for k, v in values.items()}
+    return values
+
+
+def mocap_parameters(settings, index=0):
+    params = {key: np.full(3, settings[key]) for key in (
+        "pos_noise_density", "vel_noise_density", "att_noise_density", "rate_noise_density")}
+    params.update({key: settings[key] for key in (
+        "vel_artifact_max", "vel_artifact_prob", "rate_artifact_max", "rate_artifact_prob")})
+    params["vel_artifact_prob"] *= 1.0 + settings["vel_artifact_index_scale"] * index
+    return params
+
+
+def save_resolved_config(args, output_folder):
+    if args.config is not None:
+        import yaml
+        args.settings["common"]["output_folder"] = str(Path(output_folder).resolve())
+        with open(os.path.join(output_folder, "resolved_config.yaml"), "w") as stream:
+            yaml.safe_dump(args.settings, stream, sort_keys=False)
+
+
+def run_single(args):
+    """Run the basic_usage.py experiment without importing its executing script."""
+    from rotorpy.environments import Environment
+    from rotorpy.vehicles.multirotor import Multirotor
+    from rotorpy.controllers.quadrotor_control import SE3Control
+    from rotorpy.trajectories.circular_traj import ThreeDCircularTraj
+    from rotorpy.wind.default_winds import NoWind, SinusoidWind
+    from rotorpy.sensors.imu import Imu
+    from rotorpy.sensors.external_mocap import MotionCapture
+
+    c = args.settings["common"]
+    output_folder = c["output_folder"] or os.path.join(os.path.dirname(__file__), c["output_name"] + "_out")
+    output_folder = os.path.abspath(output_folder)
+    os.makedirs(output_folder, exist_ok=True)
+    save_resolved_config(args, output_folder)
+    print(f"Output folder: {output_folder}")
+    world = World.from_file(c["world_file"])
+    imu = Imu(imu_parameters(c["imu"]["accel_noise_density"]),
+              imu_parameters(c["imu"]["gyro_noise_density"]),
+              p_BS=np.zeros(3), R_BS=np.eye(3), sampling_rate=c["imu"]["sampling_rate"])
+    mocap = MotionCapture(sampling_rate=c["sim_rate"],
+                          mocap_params=mocap_parameters(c["mocap"]),
+                          with_artifacts=c["mocap"]["artifacts_even_agents"])
+    estimator = None
+    if c["estimator"] == "wind_ukf":
+        from rotorpy.estimators.wind_ukf import WindUKF
+        estimator = WindUKF(quad_params)
+    controller = SE3Control(quad_params)
+    for key in ("kp_pos", "kd_pos"):
+        setattr(controller, key, np.asarray(c["controller"][key], dtype=float))
+    controller.kp_att = c["controller"]["kp_att"]
+    controller.kd_att = c["controller"]["kd_att"]
+    controller.kp_vel = 0.1 * controller.kp_pos
+    trajectory = ThreeDCircularTraj(
+        center=np.asarray(c["trajectory"]["center"]),
+        radius=np.asarray(c["trajectory"]["radius"]),
+        freq=np.asarray(c["trajectory"]["frequency"]),
+    )
+    wind = NoWind()
+    if c["wind"]["kind"] == "sinusoid":
+        wind = SinusoidWind(**{k: np.asarray(v) for k, v in c["wind"].items() if k != "kind"})
+    vehicle = Multirotor(quad_params)
+    initial = c["initial"]
+    vehicle.initial_state = {
+        "x": np.asarray(initial["position"], dtype=float),
+        "v": np.asarray(initial["velocity"], dtype=float),
+        "q": np.asarray(initial["quaternion"], dtype=float),
+        "w": np.asarray(initial["body_rates"], dtype=float),
+        "wind": np.zeros(3),
+        "rotor_speeds": np.full(4, initial["rotor_speed"]),
+    }
+    simulation = Environment(vehicle=vehicle, controller=controller, trajectory=trajectory,
+                             wind_profile=wind, imu=imu, mocap=mocap, estimator=estimator,
+                             world=world, sim_rate=c["sim_rate"], safety_margin=c["safety_margin"])
+    result = simulation.run(
+        t_final=c["t_final"], use_mocap=c["use_mocap"], terminate=False,
+        plot=c["plot"], plot_mocap=True, plot_estimator=True, plot_imu=True,
+        animate_bool=not c["no_animation"], animate_wind=c["animate_wind"],
+        verbose=c["verbose"], fname=os.path.join(output_folder, c["output_name"]),
+    )
+    simulation.save_to_csv(os.path.join(output_folder, c["output_name"] + ".csv"))
+    return result
 
 
 def run_world(args):
@@ -598,6 +726,11 @@ def run_world(args):
     # ------------------------------------------------------------
     if args.headless:
         matplotlib.use("Agg")
+
+    config = args.settings
+    common = config["common"]
+    if common["mode"] == "single":
+        return run_single(args)
 
     print("Start configuration")
     t0 = time.perf_counter()
@@ -614,13 +747,14 @@ def run_world(args):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     output_name = args.output_name
 
-    if args.output_folder is not None:
-        output_folder = args.output_folder
+    if common["output_folder"] is not None:
+        output_folder = common["output_folder"]
     else:
         output_folder = os.path.join(script_dir, output_name + "_out")
 
     os.makedirs(output_folder, exist_ok=True)
     print(f"Output folder: {output_folder}")
+    save_resolved_config(args, output_folder)
 
     # ------------------------------------------------------------
     # Select the device, CPU or GPU
@@ -644,21 +778,8 @@ def run_world(args):
     num_gmm_components = args.num_gmm_components
     t_final = args.t_final
 
-    world = World.from_file(
-        os.path.abspath(
-            os.path.join(
-                os.path.dirname(__file__),
-                "..",
-                "rotorpy",
-                "worlds",
-                "wide_open.json",
-            )
-        )
-    )
-
-    # Set up the sampling rate
-    dt = 0.01
-    sampling_rate = int(1/dt)
+    world = World.from_file(common["world_file"])
+    sampling_rate = common["sim_rate"]
 
     # ------------------------------------------------------------
     # Set up visualization bounds
@@ -669,17 +790,18 @@ def run_world(args):
     # ------------------------------------------------------------
     # Fix the random seed
     # ------------------------------------------------------------
-    seed = 0  # edit this integer to change the deterministic run
+    seed = common["seed"]
     rng = np.random.default_rng(seed)
 
     # ------------------------------------------------------------
     # Construct the target positions
     # ------------------------------------------------------------
     # Component centers in [-4, 4] for each axis
-    mean_des = 8.0 * (rng.random((num_gmm_components, 2)) - 0.5)
+    target = common["target"]
+    mean_des = (target["center_max"] - target["center_min"]) * rng.random((num_gmm_components, 2)) + target["center_min"]
 
     # Component covariance diag([0.25, 0.25]) => std = [0.5, 0.5]
-    var_des = np.array([0.25, 0.25], dtype=float)
+    var_des = np.asarray(target["variance"], dtype=float)
     std_des = np.sqrt(var_des)
 
     # Generate the target position via Gaussian mixture model
@@ -699,62 +821,38 @@ def run_world(args):
     targets = torch.zeros((num_samples, 3), device=device, dtype=dtype)
     targets[:, 0] = torch.as_tensor(samples_xy[:, 0], device=device, dtype=dtype)
     targets[:, 1] = torch.as_tensor(samples_xy[:, 1], device=device, dtype=dtype)
+    targets[:, 2] = target["altitude"]
     targeted_positions_tensor = targets
 
-    # Initialize the coordinator(s)
-    # Neighbors: ceil(5% of N), force odd, cap at N-1
-    k_raw = int(np.ceil(0.05 * num_vehicles))
-    if (k_raw % 2) == 0:
-        k_raw += 1
-    num_neighbors = min(k_raw, num_vehicles - 1)
-
-    doot_config = DootConfig(
-        num_neighbors=num_neighbors,
-        max_iter_primaldual=10,
-        use_random_sampling=True,
-        num_trial_move_samples=300,
-        mean_trial_move=[0.0, 0.0, 0.0],
-        var_trial_move=[0.05, 0.05, 1e-6],
-        min_displacement_norm=0.1,
-        planar_std_threshold=0.1,
-    )
-
-    # ------------------------------------------------------------
-    # Initialize the coordinator
-    # ------------------------------------------------------------
     idxs = list(range(num_vehicles))
-    vehicles_list = [None] * num_vehicles
-
-    cbf_config = None
-    if args.use_cbf:
-        cbf_config = CbfConfig(
-            kde_bandwidth=args.cbf_kde_bandwidth,
-            density_upper_bound=args.cbf_density_upper_bound,
-            density_lower_bound=args.cbf_density_lower_bound,
-            density_upper_gain=args.cbf_density_upper_gain,
-            density_lower_gain=args.cbf_density_lower_gain,
+    coordinator = None
+    if config["doot"]["enabled"]:
+        doot = config["doot"]
+        doot_config = DootConfig(
+            num_neighbors=neighbor_count(config),
+            **{k: v for k, v in doot.items()
+               if k not in ("enabled", "algorithm", "num_neighbors", "neighbor_fraction", "velocity_max")},
         )
-        print(f"B-CBF enabled: bw={cbf_config.kde_bandwidth}, "
-              f"rho_max={cbf_config.density_upper_bound}, "
-              f"rho_min={cbf_config.density_lower_bound}, "
-              f"R={cbf_config.interaction_radius:.4f}")
-
-    coordinator = BatchedDootCbfCoordinator(
-        vehicles=vehicles_list,
-        velocity_max=1.0,
-        targeted_positions=targeted_positions_tensor,
-        doot_config=doot_config,
-        apply_cbf=args.use_cbf,
-        cbf_config=cbf_config,
-        idxs=idxs,
-    )
+        cbf_config = None
+        if config["cbf"]["enabled"]:
+            cbf_config = CbfConfig(**{k: v for k, v in config["cbf"].items() if k != "enabled"})
+            print(f"B-CBF enabled: bw={cbf_config.kde_bandwidth}, "
+                  f"rho_max={cbf_config.density_upper_bound}, rho_min={cbf_config.density_lower_bound}")
+        coordinator = BatchedDootCbfCoordinator(
+            vehicles=[None] * num_vehicles,
+            velocity_max=doot["velocity_max"],
+            targeted_positions=targeted_positions_tensor,
+            doot_config=doot_config,
+            apply_cbf=config["cbf"]["enabled"], cbf_config=cbf_config, idxs=idxs,
+        )
 
     # ------------------------------------------------------------
     # Construct the vehicle initial positions
     # ------------------------------------------------------------
     # Agent init (ut02-style): N([5,5], diag([2,6])) with z=0, rejection-sampled inside world extents
-    mean_init_xy = np.array([5.0, 5.0], dtype=float)
-    std_init_xy = np.sqrt(np.array([2.0, 6.0], dtype=float))
+    initial = common["initial"]
+    mean_init_xy = np.asarray(initial["mean_xy"], dtype=float)
+    std_init_xy = np.sqrt(np.asarray(initial["variance_xy"], dtype=float))
 
     pos_init_xy = rejection_sample_xy(
         rng=rng,
@@ -768,19 +866,19 @@ def run_world(args):
     )
 
     # Build RotorPy initial-state dicts (z fixed at 0)
-    init_rotor_speed = 1788.53
+    init_rotor_speed = initial["rotor_speed"]
 
     # positions (num_vehicles,3) torch
     x_init = torch.zeros((num_vehicles, 3), device=device, dtype=dtype)
     x_init[:, 0] = torch.as_tensor(pos_init_xy[:, 0], device=device, dtype=dtype)
     x_init[:, 1] = torch.as_tensor(pos_init_xy[:, 1], device=device, dtype=dtype)
-    x_init[:, 2] = 0.0
+    x_init[:, 2] = initial["altitude"]
 
     init_positions = {
         "x": x_init,
-        "v": torch.zeros((num_vehicles, 3), device=device, dtype=dtype),
-        "q": torch.tensor([0.0, 0.0, 0.0, 1.0], device=device, dtype=dtype).repeat(num_vehicles, 1),
-        "w": torch.zeros((num_vehicles, 3), device=device, dtype=dtype),
+        "v": torch.tensor(initial["velocity"], device=device, dtype=dtype).repeat(num_vehicles, 1),
+        "q": torch.tensor(initial["quaternion"], device=device, dtype=dtype).repeat(num_vehicles, 1),
+        "w": torch.tensor(initial["body_rates"], device=device, dtype=dtype).repeat(num_vehicles, 1),
         "wind": torch.zeros((num_vehicles, 3), device=device, dtype=dtype),
         "rotor_speeds": torch.full((num_vehicles, 4), init_rotor_speed, device=device, dtype=dtype),
     }
@@ -801,10 +899,10 @@ def run_world(args):
     )
 
     # Optional: specify feedback gains for each drone in the batch.
-    kp_pos = torch.tensor([6.5, 6.5, 15], device=device, dtype=dtype).repeat(num_vehicles, 1)
-    kd_pos = torch.tensor([4.0, 4.0, 9], device=device, dtype=dtype).repeat(num_vehicles, 1)
-    kp_att = torch.tensor([544.0], device=device, dtype=dtype).repeat(num_vehicles, 1)
-    kd_att = torch.tensor([46.64], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    kp_pos = torch.tensor(common["controller"]["kp_pos"], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    kd_pos = torch.tensor(common["controller"]["kd_pos"], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    kp_att = torch.tensor([common["controller"]["kp_att"]], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    kd_att = torch.tensor([common["controller"]["kd_att"]], device=device, dtype=dtype).repeat(num_vehicles, 1)
     batched_controller = BatchedSE3Control(
         batch_params,
         num_vehicles,
@@ -817,10 +915,10 @@ def run_world(args):
     # ------------------------------------------------------------
     batched_trajectory = BatchedVelocityReference(
         init_pos=init_positions["x"],     # (num_vehicles,3) torch
-        init_yaw=0.0,
+        init_yaw=common["trajectory"]["init_yaw"],
         init_time=0.0,
-        yaw_mode="velocity_heading",
-        yaw_speed_eps=1e-3,
+        yaw_mode=common["trajectory"]["yaw_mode"],
+        yaw_speed_eps=common["trajectory"]["yaw_speed_eps"],
     )
 
     # IMPORTANT: seed initial vel cmd so update() won't throw
@@ -834,37 +932,31 @@ def run_world(args):
     # ------------------------------------------------------------
     # Initialize the IMU
     # ------------------------------------------------------------
-    batched_imu = BatchedImu(num_vehicles, device=device)
+    imu_settings = common["imu"]
+    batched_imu = BatchedImu(
+        num_vehicles, device=device, sampling_rate=imu_settings["sampling_rate"],
+        accelerometer_params=imu_parameters(imu_settings["accel_noise_density"], device),
+        gyroscope_params=imu_parameters(imu_settings["gyro_noise_density"], device),
+    )
 
     # ------------------------------------------------------------
     # Initialize the motion capture
     # ------------------------------------------------------------
-    mocap_params_list = []
-    base_vel_artifact_prob = 0.001
-    for i in range(num_vehicles):
-        mp_i = {
-            "pos_noise_density": (0.0005 * torch.ones((3,), dtype=dtype)),
-            "vel_noise_density": (0.005 * torch.ones((3,), dtype=dtype)),
-            "att_noise_density": (0.0005 * torch.ones((3,), dtype=dtype)),
-            "rate_noise_density": (0.0005 * torch.ones((3,), dtype=dtype)),
-            "vel_artifact_max": torch.tensor(5.0, dtype=dtype),
-            "vel_artifact_prob": torch.tensor(base_vel_artifact_prob * (1.0 + 0.1 * i), dtype=dtype),
-            "rate_artifact_max": torch.tensor(1.0, dtype=dtype),
-            "rate_artifact_prob": torch.tensor(0.0002, dtype=dtype),
-        }
-        mocap_params_list.append(mp_i)
-    with_artifacts_list = [(i % 2) == 0 for i in range(num_vehicles)]
-    batched_mocap = BatchedMotionCapture(num_vehicles,
-        sampling_rate=sampling_rate,
-        mocap_params=mocap_params_list,
-        with_artifacts=with_artifacts_list,
-        device=device)
-
-    # ------------------------------------------------------------
-    # Initialize EKF wind
-    # ------------------------------------------------------------
-    batched_quad_params = convert_params_to_batched(all_quad_params, device=device)
-    batched_wind_ekf = BatchedWindEKF(num_vehicles, batched_quad_params, device=device)
+    mocap_settings = common["mocap"]
+    mocap_params_list = [
+        {key: torch.as_tensor(value, dtype=dtype) for key, value in mocap_parameters(mocap_settings, i).items()}
+        for i in range(num_vehicles)
+    ]
+    with_artifacts_list = [mocap_settings["artifacts_even_agents"] and (i % 2 == 0)
+                           for i in range(num_vehicles)]
+    batched_mocap = BatchedMotionCapture(
+        num_vehicles, sampling_rate=sampling_rate, mocap_params=mocap_params_list,
+        with_artifacts=with_artifacts_list, device=device,
+    )
+    batched_wind_ekf = None
+    if common["estimator"] == "wind_ekf":
+        batched_quad_params = convert_params_to_batched(all_quad_params, device=device)
+        batched_wind_ekf = BatchedWindEKF(num_vehicles, batched_quad_params, device=device)
 
     # ------------------------------------------------------------
     # Initialize the environment
@@ -873,14 +965,14 @@ def run_world(args):
         vehicles=batched_vehicle,
         controllers=batched_controller,
         trajectories=batched_trajectory,
-        coordinators=[coordinator],
+        coordinators=[coordinator] if coordinator is not None else None,
         imus=batched_imu,
         mocaps=batched_mocap,
         estimators=batched_wind_ekf,
         world=world,
         wind_profile=batched_wind_profile,
         sim_rate=sampling_rate,
-        safety_margin=0.25,
+        safety_margin=common["safety_margin"],
     )
 
     # Set initial state AFTER environment is created
@@ -894,11 +986,13 @@ def run_world(args):
 
     results = sim_instance.run(
         t_final=t_final,
-        use_mocap=False,
+        use_mocap=common["use_mocap"],
         terminate=False,
         animate_bool=False,
         animate_wind=False,
-        verbose=True,
+        verbose=common["verbose"],
+        check_drone_collisions=common["check_drone_collisions"],
+        drone_collision_radius=common["drone_collision_radius"],
         fname=None,
     )
 
@@ -953,7 +1047,8 @@ def run_world(args):
         t0 = time.perf_counter()
 
         save_swarm_animation(results, output_folder, output_name, world,
-                              target_positions_xy=samples_xy)
+                              target_positions_xy=samples_xy,
+                              animate_wind=common["animate_wind"])
 
         t1 = time.perf_counter()
         print(f"Finish quadrotor animation output in {t1 - t0:.3f} seconds")
@@ -978,7 +1073,8 @@ def run_world(args):
         print("Start per-agent plot and CSV output")
         t0 = time.perf_counter()
 
-        save_per_agent_outputs(results, world, output_folder, num_vehicles, output_name)
+        save_per_agent_outputs(results, world, output_folder, num_vehicles, output_name,
+                               plot=common["plot"])
 
         t1 = time.perf_counter()
         print(f"Finish per-agent output in {t1 - t0:.3f} seconds")

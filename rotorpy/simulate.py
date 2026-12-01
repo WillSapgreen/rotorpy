@@ -370,9 +370,16 @@ def simulate_batch(
     estimator=None,
     use_mocap=False,
     coordinators=None,
+    check_drone_collisions=False,
+    drone_collision_radius=None,
 ):
     """
     Batched simulation (torch states internally) with optional batched coordinators.
+
+    Drone-to-drone collision checks are opt-in via check_drone_collisions.
+    drone_collision_radius is the common sphere radius in metres (None uses
+    safety_margin). Both touching drones stop with ExitStatus.COLLISION; stopped
+    drones retain their poses and remain obstacles. Requires a shared world.
 
     - If coordinators is None: follow existing simulate_batch logic (no coordinator usage),
       except we seed/push vel_cmd once for push-based BatchedVelocityReference.
@@ -458,6 +465,12 @@ def simulate_batch(
             raise ValueError(f"initial_states[{k}] must be a torch.Tensor")
 
     num_drones = vehicles.num_drones
+    if check_drone_collisions:
+        if isinstance(world, (list, tuple)):
+            raise ValueError("Drone collisions require a shared world, not independent per-drone worlds.")
+        radius = safety_margin if drone_collision_radius is None else drone_collision_radius
+        if not np.isscalar(radius) or not np.isfinite(radius) or radius <= 0:
+            raise ValueError("drone_collision_radius must be a positive finite scalar.")
     if wind_profile is None:
         wind_profile = rotorpy.wind.default_winds.BatchedNoWind(num_drones)
     t_final = np.array(t_final, dtype=float)
@@ -583,7 +596,9 @@ def simulate_batch(
 
         # Evaluate exits before advancing any agent.
         ste, ce = safety_exit_batch(world, safety_margin, state[-1], flat[-1], control[-1],
-                                    check_collisions, collision_tensors)
+                                    check_collisions, collision_tensors,
+                                    check_drone_collisions=check_drone_collisions,
+                                    drone_collision_radius=drone_collision_radius)
         ne = normal_exit(time_array[-1], state[-1])
         ne = np.zeros(num_drones, dtype=bool) if ne is None else np.broadcast_to(np.asarray(ne, dtype=bool), (num_drones,))
         te = time_exit_batch(time_array[-1], t_final)
@@ -996,7 +1011,8 @@ def _collisions_torch(x, lower, upper, extents, margin):
     return block_collisions | (boundary_dist < 0)
 
 
-def safety_exit_batch(world, margin, state, flat, control, check_collisions=True, collision_tensors=None):
+def safety_exit_batch(world, margin, state, flat, control, check_collisions=True, collision_tensors=None,
+                      *, check_drone_collisions=False, drone_collision_radius=None):
     """
     Return a (status, collision_status) tuple of bool arrays, one per drone.
     ``status`` is True if the drone's stability safety conditions are
@@ -1005,7 +1021,11 @@ def safety_exit_batch(world, margin, state, flat, control, check_collisions=True
     world boundary. ``world`` may be a single World object (shared by all
     drones) or a list/tuple of length B of Worlds (one per drone; a None entry
     is an empty world that can never collide). With ``check_collisions=False``
-    the collision term is skipped.
+    the world-collision term is skipped. Drone-to-drone checks are independently
+    enabled by check_drone_collisions (default False). Each drone is a sphere
+    with drone_collision_radius (default: margin); touching spheres mark both
+    drones as collided. This is a sampled-position check, not contact dynamics
+    or continuous collision detection between integration steps.
 
     The checks run in torch on the same device as ``state`` (no numpy/CPU
     round-trip for the positions). ``collision_tensors`` optionally provides
@@ -1021,6 +1041,18 @@ def safety_exit_batch(world, margin, state, flat, control, check_collisions=True
             collision_tensors = world_collision_tensors(world, device, state['x'].dtype)
         lower, upper, extents = collision_tensors
         collision_status = _collisions_torch(state['x'], lower, upper, extents, margin)
+    if check_drone_collisions:
+        if isinstance(world, (list, tuple)):
+            raise ValueError("Drone collisions require a shared world.")
+        radius = margin if drone_collision_radius is None else drone_collision_radius
+        if not np.isscalar(radius) or not np.isfinite(radius) or radius <= 0:
+            raise ValueError("drone_collision_radius must be a positive finite scalar.")
+        # Stopped drones remain obstacles at the poses retained by simulate_batch.
+        distances = torch.cdist(state["x"], state["x"],
+                                compute_mode="donot_use_mm_for_euclid_dist")
+        contacts = distances <= 2.0 * radius
+        contacts.fill_diagonal_(False)
+        collision_status |= contacts.any(dim=1)
     return status.cpu().numpy(), collision_status.cpu().numpy()
 
 def get_coord_indices_batch(coord, num_drones: int) -> np.ndarray:

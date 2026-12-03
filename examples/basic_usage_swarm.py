@@ -718,6 +718,51 @@ def run_single(args):
     return result
 
 
+def build_doot_coordinator(config, world, component_means, targeted_positions):
+    """Select the planner without changing the reference filter or SE3 controller."""
+    doot = config["doot"]
+    if not doot["enabled"]:
+        return None
+    n = config["common"]["num_vehicles"]
+    idxs = list(range(n))
+    if doot["algorithm"] == "legacy":
+        legacy_fields = ("max_iter_primaldual", "use_random_sampling", "num_trial_move_samples",
+                         "mean_trial_move", "var_trial_move", "min_displacement_norm",
+                         "planar_std_threshold")
+        doot_config = DootConfig(num_neighbors=neighbor_count(config),
+                                 **{key: doot[key] for key in legacy_fields})
+        cbf_config = None
+        if config["cbf"]["enabled"]:
+            cbf_config = CbfConfig(**{k: v for k, v in config["cbf"].items() if k != "enabled"})
+            print(f"B-CBF enabled: bw={cbf_config.kde_bandwidth}, "
+                  f"rho_max={cbf_config.density_upper_bound}, rho_min={cbf_config.density_lower_bound}")
+        return BatchedDootCbfCoordinator(
+            vehicles=[None] * n, velocity_max=doot["velocity_max"],
+            targeted_positions=targeted_positions, doot_config=doot_config,
+            apply_cbf=config["cbf"]["enabled"], cbf_config=cbf_config, idxs=idxs,
+        )
+    if doot["algorithm"] != "wendland":
+        raise ValueError("Unknown DOOT algorithm.")
+    if config["cbf"]["enabled"]:
+        raise ValueError("B-CBF is not yet integrated with Wendland DOOT.")
+    from rotorpy.coordinators.wendland_doot import DootSettings, Grid, gmm_target
+    from rotorpy.coordinators.wendland_doot_coordinator import WendlandDootCoordinator
+
+    xmin, xmax, ymin, ymax, _, _ = get_world_extents(world)
+    w = doot["wendland"]
+    grid = Grid(np.linspace(xmin, xmax, w["grid_resolution"]),
+                np.linspace(ymin, ymax, w["grid_resolution"]))
+    density = gmm_target(grid, component_means, config["common"]["target"]["variance"])
+    settings = DootSettings(**{k: v for k, v in w.items() if k != "grid_resolution"})
+    print(f"Wendland DOOT: CPU float64 solve every {doot['update_period']:g} s; "
+          f"grid={w['grid_resolution']}x{w['grid_resolution']}, terminal={w['terminal']}")
+    return WendlandDootCoordinator(
+        grid=grid, rho_target=density, settings=settings, idxs=idxs,
+        update_period=doot["update_period"],
+        device=targeted_positions.device, dtype=targeted_positions.dtype,
+    )
+
+
 def run_world(args):
     import time
 
@@ -824,27 +869,7 @@ def run_world(args):
     targets[:, 2] = target["altitude"]
     targeted_positions_tensor = targets
 
-    idxs = list(range(num_vehicles))
-    coordinator = None
-    if config["doot"]["enabled"]:
-        doot = config["doot"]
-        doot_config = DootConfig(
-            num_neighbors=neighbor_count(config),
-            **{k: v for k, v in doot.items()
-               if k not in ("enabled", "algorithm", "num_neighbors", "neighbor_fraction", "velocity_max")},
-        )
-        cbf_config = None
-        if config["cbf"]["enabled"]:
-            cbf_config = CbfConfig(**{k: v for k, v in config["cbf"].items() if k != "enabled"})
-            print(f"B-CBF enabled: bw={cbf_config.kde_bandwidth}, "
-                  f"rho_max={cbf_config.density_upper_bound}, rho_min={cbf_config.density_lower_bound}")
-        coordinator = BatchedDootCbfCoordinator(
-            vehicles=[None] * num_vehicles,
-            velocity_max=doot["velocity_max"],
-            targeted_positions=targeted_positions_tensor,
-            doot_config=doot_config,
-            apply_cbf=config["cbf"]["enabled"], cbf_config=cbf_config, idxs=idxs,
-        )
+    coordinator = build_doot_coordinator(config, world, mean_des, targeted_positions_tensor)
 
     # ------------------------------------------------------------
     # Construct the vehicle initial positions
@@ -998,6 +1023,13 @@ def run_world(args):
 
     t1 = time.perf_counter()
     print(f"Finish simulation in {t1 - t0:.3f} seconds")
+    if coordinator is not None and config["doot"]["algorithm"] == "wendland":
+        coordinator.save_diagnostics(os.path.join(output_folder, "wendland_plans.npz"))
+        if coordinator.history:
+            peak = max(row["max_speed"] for row in coordinator.history)
+            violation = max(row["constraint_violation"] for row in coordinator.history)
+            print(f"Wendland plans: {len(coordinator.history)}; peak command speed={peak:.6g}; "
+                  f"max squared-speed constraint excess={violation:.6g}")
 
     # Ensure all state arrays are numpy before post-processing
     for k, v in results["state"].items():

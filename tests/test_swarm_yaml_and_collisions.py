@@ -70,7 +70,7 @@ def test_paths_resolve_against_yaml(demo, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('content', [
     'common:\n  num_vehicels: 30\n',
-    'doot:\n  algorithm: wendland\n',
+    'doot:\n  algorithm: unknown_planner\n',
     'mpc:\n  enabled: true\n',
     'common:\n  mode: single\n  num_vehicles: 2\n',
     'common:\n  check_drone_collisions: "false"\n',

@@ -34,12 +34,20 @@ class WendlandDootCoordinator:
         self._next_time = None
         self._last_call = None
         self.history = []
+        self._plan = None
 
     def get_indices(self):
         return self._idxs.copy()
 
     def get_vel_cmds(self):
         return self._vel_cmds
+
+    def get_plan(self):
+        """Latest plan event for reference generators; unchanged between solves."""
+        if self._plan is None:
+            raise RuntimeError('Call step before requesting a plan.')
+        return {key: value.clone() if torch.is_tensor(value) else value
+                for key, value in self._plan.items()}
 
     def step(self, cur_time, states):
         """Plan at the first call and each update period; otherwise hold velocity.
@@ -70,6 +78,9 @@ class WendlandDootCoordinator:
         velocity = self.planner.step(positions, self.rho_target)
         self._vel_cmds[:, :2] = torch.as_tensor(velocity, dtype=self.dtype, device=self.device)
         self._vel_cmds[:, 2] = 0.0
+        self._plan = dict(plan_id=len(self.history), time=t,
+                          positions=torch.as_tensor(xyz, device=self.device, dtype=self.dtype).clone(),
+                          velocity=self._vel_cmds.clone())
         self.history.append(dict(
             time=t, positions=positions.copy(), velocity=velocity.copy(),
             alpha=self.planner.alpha.copy(), lam=self.planner.lam.copy(),

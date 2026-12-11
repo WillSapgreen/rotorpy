@@ -224,12 +224,14 @@ class BatchedSE3Control(object):
     def normalize(self, x):
         return x / torch.norm(x, dim=-1, keepdim=True)
 
-    def update(self, t, states, flat_outputs, idxs=None):
+    def update(self, t, states, flat_outputs, idxs=None, *, acceleration=None):
         '''
         Computes a batch of control outputs for the drones specified by idxs
         :param states: a dictionary of pytorch tensors containing the states of the quadrotors (expects double precision)
         :param flat_outputs: a dictionary of pytorch tensors containing the reference trajectories for each quad. (expects double precision)
         :param idxs: a list of which drones to update
+        :param acceleration: optional full-batch net world acceleration (without gravity).
+            When supplied this replaces position/velocity feedback and x_ddot.
         :return:
         '''
         if idxs is None:
@@ -237,10 +239,16 @@ class BatchedSE3Control(object):
         pos_err = states['x'][idxs].double() - flat_outputs['x'][idxs].double()
         dpos_err = states['v'][idxs].double() - flat_outputs['x_dot'][idxs].double()
 
-        F_des = self.params.mass[idxs] * (-self.kp_pos[idxs] * pos_err
-                             - self.kd_pos[idxs] * dpos_err
-                             + flat_outputs['x_ddot'][idxs].double()
-                             + torch.tensor([0, 0, self.params.g], device=self.device))
+        if acceleration is None:
+            net_acceleration = (-self.kp_pos[idxs] * pos_err
+                                - self.kd_pos[idxs] * dpos_err
+                                + flat_outputs['x_ddot'][idxs].double())
+        else:
+            if acceleration.shape != states['x'].shape:
+                raise ValueError('acceleration must have full-batch shape (num_drones, 3).')
+            net_acceleration = acceleration[idxs].to(device=self.device, dtype=torch.float64)
+        F_des = self.params.mass[idxs] * (
+            net_acceleration + torch.tensor([0, 0, self.params.g], device=self.device))
 
 
         R = roma.unitquat_to_rotmat(states['q'][idxs]).double()
@@ -270,7 +278,9 @@ class BatchedSE3Control(object):
         cmd_motor_speeds = torch.sign(cmd_motor_speeds) * torch.sqrt(torch.abs(cmd_motor_speeds))
 
         cmd_q = roma.rotmat_to_unitquat(R_des)
-        cmd_v = -self.kp_vel[idxs] * pos_err + flat_outputs['x_dot'][idxs].double()
+        cmd_v = flat_outputs['x_dot'][idxs].double()
+        if acceleration is None:
+            cmd_v = cmd_v - self.kp_vel[idxs] * pos_err
 
         control_inputs = BatchedSE3Control._unpack_control(cmd_motor_speeds,
                                                            cmd_rotor_thrusts,

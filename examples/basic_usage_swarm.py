@@ -1,7 +1,7 @@
 """
 basic_usage_swarm.py
-Run a single-vehicle trajectory or DOOT swarm from common/doot/cbf YAML sections.
-Existing CLI arguments override YAML settings. MPC is not integrated here.
+Run a single-vehicle trajectory or DOOT swarm from common/doot/cbf/mpc YAML sections.
+Existing CLI arguments override YAML settings. Planar MPC is optional for Wendland DOOT.
 """
 
 
@@ -531,7 +531,7 @@ def parse_args(argv=None):
         description="Single-vehicle or DOOT swarm simulation configured by YAML"
     )
 
-    parser.add_argument("--config", help="YAML file with common, doot and cbf sections")
+    parser.add_argument("--config", help="YAML file with common, doot, cbf and mpc sections")
     parser.add_argument("--check-drone-collisions", action=argparse.BooleanOptionalAction,
                         help="Enable or disable drone-to-drone sphere collision checks")
     parser.add_argument("--drone-collision-radius", type=float,
@@ -579,6 +579,9 @@ def parse_args(argv=None):
     parser.add_argument("--use-cpu", action="store_true",
                         help="Force CPU even if CUDA is available")
 
+    parser.add_argument("--use-mpc", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable planar MPC tracking for Wendland DOOT")
+
     # --- CBF options ---
     parser.add_argument("--use-cbf", action=argparse.BooleanOptionalAction,
                         help="Enable density-based Control Barrier Function (B-CBF)")
@@ -613,11 +616,13 @@ def parse_args(argv=None):
                    "density_upper_gain", "density_lower_gain")
         cli_defaults.update({"cbf_" + key: config["cbf"][key] for key in cbf_cli})
         cli_defaults["use_cbf"] = config["cbf"]["enabled"]
+        cli_defaults["use_mpc"] = config["mpc"]["enabled"]
         parser.set_defaults(**cli_defaults)
         args = parser.parse_args(argv)
         config["common"].update({key: getattr(args, key) for key in common_cli})
         config["cbf"].update({key: getattr(args, "cbf_" + key) for key in cbf_cli})
         config["cbf"]["enabled"] = args.use_cbf
+        config["mpc"]["enabled"] = args.use_mpc
         # Relative CLI output paths use the caller's directory.
         if config["common"]["output_folder"] is not None:
             config["common"]["output_folder"] = str(Path(config["common"]["output_folder"]).expanduser().resolve())
@@ -719,7 +724,7 @@ def run_single(args):
 
 
 def build_doot_coordinator(config, world, component_means, targeted_positions):
-    """Select the planner without changing the reference filter or SE3 controller."""
+    """Select the planner independently of the tracking controller."""
     doot = config["doot"]
     if not doot["enabled"]:
         return None
@@ -761,6 +766,77 @@ def build_doot_coordinator(config, world, component_means, targeted_positions):
         update_period=doot["update_period"],
         device=targeted_positions.device, dtype=targeted_positions.dtype,
     )
+
+
+def build_tracking_pipeline(config, batch_params, init_positions, device):
+    """Select filtering + SE3 or planar MPC + altitude/attitude control."""
+    common = config["common"]
+    num_vehicles = len(init_positions["x"])
+    dtype = torch.float64
+    kp_pos = torch.tensor(common["controller"]["kp_pos"], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    kd_pos = torch.tensor(common["controller"]["kd_pos"], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    kp_att = torch.tensor([common["controller"]["kp_att"]], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    kd_att = torch.tensor([common["controller"]["kd_att"]], device=device, dtype=dtype).repeat(num_vehicles, 1)
+    batched_controller = BatchedSE3Control(
+        batch_params,
+        num_vehicles,
+        device=device,
+        kp_pos=kp_pos, kd_pos=kd_pos,
+        kp_att=kp_att, kd_att=kd_att)
+
+    reference_type = BatchedVelocityReference
+    if config["mpc"]["enabled"]:
+        from rotorpy.controllers.low_level_mpc import MPCSettings
+        from rotorpy.controllers.mpc_tracking_control import BatchedMPCTrackingControl
+        from rotorpy.trajectories.ramp_reference import BatchedRampReference
+        m = config["mpc"]
+        settings = MPCSettings(**{key: m[key] for key in ("Q_x", "Q_u", "Nh", "gamma", "u_max")})
+        batched_controller = BatchedMPCTrackingControl(batched_controller, m["update_period"], settings)
+        reference_type = BatchedRampReference
+        print(f"Planar MPC: CPU float64 solve every {m['update_period']:g} s; "
+              "altitude and attitude control at the simulation rate")
+    batched_trajectory = reference_type(
+        init_pos=init_positions["x"], init_yaw=common["trajectory"]["init_yaw"], init_time=0.,
+        yaw_mode=common["trajectory"]["yaw_mode"],
+        yaw_speed_eps=common["trajectory"]["yaw_speed_eps"],
+    )
+    if hasattr(batched_trajectory, "set_vel_cmd"):
+        batched_trajectory.set_vel_cmd(torch.zeros_like(init_positions["x"]))
+    return batched_controller, batched_trajectory
+
+
+def save_tracking_diagnostics(results, coordinator, controller, path):
+    """Save comparable raw planar tracking signals for both Wendland pipelines.
+
+    cmd_acceleration_xy is requested net acceleration, not realized vehicle
+    acceleration or physical power. Post-exit samples remain NaN. The matching
+    target grid/density is saved separately in wendland_plans.npz.
+    """
+    times = np.asarray(results["time"])
+    positions = np.asarray(results["state"]["x"])
+    plan_times = np.asarray([row["time"] for row in coordinator.history])
+    if not len(plan_times):
+        return
+    slots = np.searchsorted(plan_times, times[:, 0] + 1e-9, side="right") - 1
+    if np.any(slots < 0):
+        raise ValueError("Tracking samples precede the initial plan.")
+    commands = np.asarray([row["velocity"] for row in coordinator.history])[slots]
+    nominal = np.full(positions.shape[:2] + (2,), np.nan)
+    nominal[:, coordinator.get_indices(), :] = commands
+    nominal[~np.isfinite(positions[..., :2]).all(axis=-1)] = np.nan
+    values = dict(
+        time=times, position=positions, velocity=np.asarray(results["state"]["v"]),
+        nominal_velocity_xy=nominal, reference_position=np.asarray(results["flat"]["x"]),
+        reference_velocity=np.asarray(results["flat"]["x_dot"]),
+        cmd_acceleration_xy=np.asarray(results["control"]["cmd_acc"])[..., :2],
+        exit_timesteps=np.asarray(results["exit_timesteps"]),
+        exit_status=np.asarray([status.value for status in results["exits"]]),
+        tracking_mode="mpc" if hasattr(controller, "mpc") else "velocity_filter",
+    )
+    for key in ("mpc_acceleration", "mpc_updated"):
+        if key in results["control"]:
+            values[key] = np.asarray(results["control"][key])
+    np.savez_compressed(path, **values)
 
 
 def run_world(args):
@@ -923,31 +999,8 @@ def run_world(args):
         control_abstraction="cmd_motor_speeds",
     )
 
-    # Optional: specify feedback gains for each drone in the batch.
-    kp_pos = torch.tensor(common["controller"]["kp_pos"], device=device, dtype=dtype).repeat(num_vehicles, 1)
-    kd_pos = torch.tensor(common["controller"]["kd_pos"], device=device, dtype=dtype).repeat(num_vehicles, 1)
-    kp_att = torch.tensor([common["controller"]["kp_att"]], device=device, dtype=dtype).repeat(num_vehicles, 1)
-    kd_att = torch.tensor([common["controller"]["kd_att"]], device=device, dtype=dtype).repeat(num_vehicles, 1)
-    batched_controller = BatchedSE3Control(
-        batch_params,
-        num_vehicles,
-        device=device,
-        kp_pos=kp_pos, kd_pos=kd_pos,
-        kp_att=kp_att, kd_att=kd_att)
-
-    # ------------------------------------------------------------
-    # Initialize trajectories
-    # ------------------------------------------------------------
-    batched_trajectory = BatchedVelocityReference(
-        init_pos=init_positions["x"],     # (num_vehicles,3) torch
-        init_yaw=common["trajectory"]["init_yaw"],
-        init_time=0.0,
-        yaw_mode=common["trajectory"]["yaw_mode"],
-        yaw_speed_eps=common["trajectory"]["yaw_speed_eps"],
-    )
-
-    # IMPORTANT: seed initial vel cmd so update() won't throw
-    batched_trajectory.set_vel_cmd(torch.zeros((num_vehicles, 3), device=device, dtype=dtype))
+    batched_controller, batched_trajectory = build_tracking_pipeline(
+        config, batch_params, init_positions, device)
 
     # ------------------------------------------------------------
     # Initialize the wind profile
@@ -1025,6 +1078,8 @@ def run_world(args):
     print(f"Finish simulation in {t1 - t0:.3f} seconds")
     if coordinator is not None and config["doot"]["algorithm"] == "wendland":
         coordinator.save_diagnostics(os.path.join(output_folder, "wendland_plans.npz"))
+        save_tracking_diagnostics(results, coordinator, batched_controller,
+                                  os.path.join(output_folder, "tracking_diagnostics.npz"))
         if coordinator.history:
             peak = max(row["max_speed"] for row in coordinator.history)
             violation = max(row["constraint_violation"] for row in coordinator.history)

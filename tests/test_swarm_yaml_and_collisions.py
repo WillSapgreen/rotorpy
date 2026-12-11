@@ -71,7 +71,9 @@ def test_paths_resolve_against_yaml(demo, tmp_path, monkeypatch):
 @pytest.mark.parametrize('content', [
     'common:\n  num_vehicels: 30\n',
     'doot:\n  algorithm: unknown_planner\n',
-    'mpc:\n  enabled: true\n',
+    'mpc:\n  enabled: true\n',  # Legacy DOOT does not supply scheduled ramp plans.
+    'mpc:\n  enabled: \"true\"\n',
+    'mpc:\n  Nh: 0\n',
     'common:\n  mode: single\n  num_vehicles: 2\n',
     'common:\n  check_drone_collisions: "false"\n',
 ])
@@ -132,3 +134,25 @@ def test_independent_worlds_are_not_a_shared_swarm():
     with pytest.raises(ValueError, match='shared world'):
         safety_exit_batch([None, None], 0.25, states([[0, 0, 0], [0, 0, 0]]), {}, {},
                           check_collisions=False, check_drone_collisions=True)
+
+
+def test_mpc_yaml_and_explicit_disable(demo):
+    config = str(EXAMPLES / 'configs/basic_usage_wendland_mpc.yaml')
+    args = demo.parse_args(['--config', config])
+    assert args.settings['mpc']['enabled']
+    assert args.settings['mpc']['update_period'] == 0.05
+    assert args.settings['doot']['update_period'] == 0.85
+    assert args.settings['common']['wind']['kind'] == 'none'
+    assert not args.settings['cbf']['enabled']
+    disabled = demo.parse_args(['--config', config, '--no-use-mpc'])
+    assert not disabled.settings['mpc']['enabled']
+    assert disabled.settings['common'] == args.settings['common']
+    assert disabled.settings['doot'] == args.settings['doot']
+
+
+@pytest.mark.parametrize('period', [0.085, 0.1, 1.0])
+def test_mpc_period_must_align_with_physics_and_planning(demo, tmp_path, period):
+    config = tmp_path / 'bad.yaml'
+    config.write_text(f'doot:\n  algorithm: wendland\nmpc:\n  enabled: true\n  update_period: {period}\n')
+    with pytest.raises(SystemExit):
+        demo.parse_args(['--config', str(config)])

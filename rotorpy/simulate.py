@@ -384,6 +384,8 @@ def simulate_batch(
     - If coordinators is None: follow existing simulate_batch logic (no coordinator usage),
       except we seed/push vel_cmd once for push-based BatchedVelocityReference.
     - If coordinators provided: compute vel_cmds via coordinators each step and push into trajectories.
+      References implementing set_plan instead receive the coordinator's latest
+      get_plan() event with its anchor position, time and identifier.
 
     Inputs:
         world, a single World object shared by all drones in the batch, or a
@@ -527,6 +529,8 @@ def simulate_batch(
             coord.step(float(time_array[-1][0]), member_states)
             v_c = coord.get_vel_cmds()  # torch (Nc,3)
             vel_cmds0[idxs_np, :] = v_c.to(device=device, dtype=dtype)
+            if hasattr(trajectories, 'set_plan'):
+                trajectories.set_plan(idxs=idxs_np, **coord.get_plan())
 
     # push
     if hasattr(trajectories, "set_vel_cmd"):
@@ -644,6 +648,8 @@ def simulate_batch(
                 coord.step(float(time_array[-1][0]), member_states)
                 v_c = coord.get_vel_cmds()  # torch (Nc,3)
                 vel_cmds[idxs_np, :] = v_c.to(device=device, dtype=dtype)
+                if hasattr(trajectories, 'set_plan'):
+                    trajectories.set_plan(idxs=idxs_np, **coord.get_plan())
 
             if hasattr(trajectories, "set_vel_cmd"):
                 trajectories.set_vel_cmd(vel_cmds)

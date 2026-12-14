@@ -196,3 +196,142 @@ def test_coordinator_runs_inside_simulate_batch(grid):
     np.testing.assert_allclose([row['time'] for row in coord.history], [0, 0.02, 0.04])
     assert result[3]['x'].shape[1:] == (n, 3)
     assert np.isfinite(result[3]['x']).all()
+
+
+def grid3d():
+    return Grid(np.linspace(-2, 2, 13), np.linspace(-2, 2, 11), np.linspace(-1, 3, 9))
+
+
+def tetrahedron():
+    return np.array([[0., 0., 0.5], [0.4, 0., 0.6], [0., 0.4, 0.7], [0.1, 0.1, 1.]])
+
+
+def test_volume_kernel_unit_mass_and_all_spatial_derivatives():
+    # Gauss-Legendre integrates the degree-seven radial polynomial exactly.
+    nodes, weights = np.polynomial.legendre.leggauss(12)
+    h = 1.7
+    r = (nodes + 1) * h / 2
+    values, _ = wendland_kernel(r*r, h, dimensions=3)
+    mass = np.sum(weights * 4*np.pi*r*r * values) * h / 2
+    assert mass == pytest.approx(1., abs=1e-13)
+    pos = tetrahedron()
+    kernel = compute_kernels(pos, DootSettings(h_field=h))
+    delta = pos[1] - pos[2]
+    for axis, name in enumerate(('D_x', 'D_y', 'D_z')):
+        eps = np.eye(3)[axis] * 1e-6
+        plus = wendland_kernel(np.sum((delta + eps)**2), h, 3)[0]
+        minus = wendland_kernel(np.sum((delta - eps)**2), h, 3)[0]
+        assert (plus-minus)/2e-6 == pytest.approx(kernel[name][1, 2], abs=1e-9)
+        np.testing.assert_allclose(kernel[name], -kernel[name].T)
+    k, d = wendland_kernel([h*h, 4*h*h], h, 3)
+    np.testing.assert_array_equal(k, 0.)
+    np.testing.assert_array_equal(d, 0.)
+
+
+@pytest.mark.parametrize('terminal', ['l2', 'kl'])
+def test_volume_grid_order_interpolation_and_chunked_integrals(terminal):
+    grid = grid3d()
+    pos = tetrahedron()
+    rho = gmm_target(grid, [[0.4, 0.5, 1.3]], [0.3, 0.4, 0.2])
+    assert grid.shape == (11, 13, 9)
+    assert grid.dimensions == 3
+    assert rho.sum() * grid.cell_volume == pytest.approx(1.)
+    np.testing.assert_allclose(grid.points[:len(grid.y), 1], grid.y)
+    np.testing.assert_allclose(grid.points[:len(grid.y), 2], grid.z[0])
+    settings = dict(terminal=terminal, h_agent=1.3, h_field=1.8)
+    full = compute_target_integrals(pos, rho, grid, DootSettings(**settings))
+    chunked = compute_target_integrals(pos, rho, grid, DootSettings(**settings, integral_chunk_size=17))
+    for key in full:
+        np.testing.assert_allclose(chunked[key], full[key], rtol=1e-12, atol=1e-14)
+    if terminal == 'kl':
+        # An affine density isolates coordinate/reshape order in the interpolator.
+        affine = 10 + grid.points @ np.array([1., 2., 3.])
+        integral = compute_target_integrals(pos, affine, grid, DootSettings(terminal='kl'))
+        np.testing.assert_allclose(integral['rho_target_at_agents'], 10 + pos @ [1., 2., 3.])
+
+
+def test_vertical_gradient_enters_dual_constraint_and_primal_update():
+    kernels = dict(D_x=np.zeros((2, 2)), D_y=np.zeros((2, 2)), D_z=np.eye(2)*2)
+    settings = DootSettings(pd_iters=1, etap=0.1, etad=0.25, epsilon_reg=0., delta_ridge=0.)
+    a, lam = primal_dual(kernels, {'K_reg': np.zeros((2, 2))}, np.zeros(2),
+                         settings, np.ones(2), np.zeros(2))
+    np.testing.assert_allclose(lam, 0.75)
+    np.testing.assert_allclose(a, 0.9)
+
+
+@pytest.mark.parametrize('terminal', ['l2', 'kl'])
+def test_3d_planner_and_coordinator_produce_vertical_velocity(terminal, tmp_path):
+    grid = grid3d()
+    pos = tetrahedron()
+    coord = WendlandDootCoordinator(
+        grid=grid, rho_target=gmm_target(grid, [[0.4, 0.5, 1.3]], [0.3, 0.4, 0.2]),
+        idxs=np.arange(4), settings=DootSettings(terminal=terminal, pd_iters=5))
+    coord.step(0., [{'x': row} for row in pos])
+    command = coord.get_vel_cmds().numpy().copy()
+    assert np.max(np.abs(command[:, 2])) > 1e-8
+    np.testing.assert_allclose(command, coord.history[0]['velocity'])
+    np.testing.assert_allclose(coord.get_plan()['positions'], pos)
+    coord.step(0.01, [{'x': row + 0.1} for row in pos])
+    np.testing.assert_array_equal(coord.get_vel_cmds(), command)
+    coord.save_diagnostics(tmp_path / '3d.npz')
+    with np.load(tmp_path / '3d.npz') as data:
+        assert data['positions'].shape == (1, 4, 3)
+        np.testing.assert_array_equal(data['grid_z'], grid.z)
+        assert data['dimensions'] == 3
+
+
+def test_3d_planner_warns_for_coplanar_bases_without_switching_dimensions():
+    grid = grid3d()
+    pos = tetrahedron()
+    pos[:, 2] = 1.
+    planner = WendlandDootPlanner(grid, DootSettings(pd_iters=2))
+    with pytest.warns(RuntimeWarning, match='affine span'):
+        velocity = planner.step(pos, gmm_target(grid, [[0., 0., 2.]], [0.3]*3))
+    assert velocity.shape == (4, 3)
+    assert planner.grid.dimensions == 3
+    np.testing.assert_array_equal(velocity[:, 2], 0.)
+
+
+def test_3d_planner_is_equivariant_under_axis_permutation():
+    grid = Grid(*[np.linspace(-2, 2, 11)]*3)
+    pos = tetrahedron()
+    means = np.array([[0.4, 0.5, 1.3]])
+    variance = np.array([0.3, 0.4, 0.2])
+    permutation = [2, 0, 1]
+    settings = DootSettings(pd_iters=5)
+    first = WendlandDootPlanner(grid, settings).step(pos, gmm_target(grid, means, variance))
+    second = WendlandDootPlanner(grid, settings).step(
+        pos[:, permutation], gmm_target(grid, means[:, permutation], variance[permutation]))
+    np.testing.assert_allclose(second, first[:, permutation], rtol=1e-11, atol=1e-13)
+
+
+def test_unnormalized_density_retains_grid_mass():
+    from rotorpy.coordinators.wendland_doot import agent_density
+    grid = grid3d()
+    inside = agent_density([[0, 0, 1]], grid, 0.8, normalize=False)
+    mixed = agent_density([[0, 0, 1], [20, 20, 20]], grid, 0.8, normalize=False)
+    np.testing.assert_allclose(mixed, inside / 2)
+
+
+def test_original_matlab_fixture_loads_without_python_chunk_setting(monkeypatch, tmp_path, grid):
+    from scipy.io import savemat
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / 'matlab_parity'))
+    fixtures = importlib.import_module('parity_fixtures')
+    runner = importlib.import_module('parity_python')
+    raw = fixtures.fixture('old', grid, [[0., 0.], [0.4, 0.2]],
+                           gmm_target(grid, [[0.5, 0.2]], [0.3, 0.4]), DootSettings(pd_iters=2))
+    del raw['integral_chunk_size']
+    path = tmp_path / 'old.mat'
+    savemat(path, raw)
+    loaded = runner.load_fixture(path)
+    assert loaded['settings'].integral_chunk_size == 10000
+    assert runner.run(loaded)['velocity_seq'].shape == (1, 2, 2)
+
+
+def test_matlab_replay_rejects_volumetric_logs(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / 'matlab_parity'))
+    fixtures = importlib.import_module('parity_fixtures')
+    path = tmp_path / '3d.npz'
+    np.savez(path, positions=tetrahedron()[None], grid_z=np.linspace(0, 2, 3))
+    with pytest.raises(ValueError, match='2D only'):
+        fixtures.replay_fixture(path, None)

@@ -1,4 +1,4 @@
-"""Unfiltered planar references anchored to each new DOOT plan."""
+"""Unfiltered XY or XYZ references anchored to each new DOOT plan."""
 import math
 
 import torch
@@ -7,12 +7,15 @@ import torch
 class BatchedRampReference:
     """p_ref(t) = measured plan position + (t - plan time) v_nom.
 
-    Altitude stays at its initial value for the downstream altitude controller.
+    In 2D mode altitude stays at its initial value. In 3D every axis follows the plan.
     Repeated delivery of the same plan must not reset the reference. This class
     generates setpoints only and does not integrate the vehicle or run MPC.
     """
     def __init__(self, init_pos, init_yaw=0.0, init_time=0.0,
-                 yaw_mode='fixed', yaw_speed_eps=1e-3):
+                 yaw_mode='fixed', yaw_speed_eps=1e-3, dimensions=2):
+        if type(dimensions) is not int or dimensions not in (2, 3):
+            raise ValueError('dimensions must be 2 or 3.')
+        self.dimensions = dimensions
         if init_pos.ndim != 2 or init_pos.shape[1] != 3 or len(init_pos) == 0:
             raise ValueError('init_pos must have shape (num_drones, 3).')
         if not torch.isfinite(init_pos).all():
@@ -42,18 +45,18 @@ class BatchedRampReference:
         if torch.any(plan_id < self._plan_ids[ids]):
             raise ValueError('Plan identifiers moved backwards.')
         fresh = plan_id > self._plan_ids[ids]
-        if not torch.any(fresh):
-            return
         p, v = [torch.as_tensor(a, device=self.device, dtype=torch.float64)
                 for a in (positions, velocity)]
         if p.shape != (len(ids), 3) or v.shape != p.shape or not torch.isfinite(p).all() or not torch.isfinite(v).all():
             raise ValueError('Plan positions and velocities must be finite arrays of shape (members, 3).')
-        if torch.any(v[:, 2] != 0):
+        if self.dimensions == 2 and torch.any(v[:, 2] != 0):
             raise ValueError('Planar ramp reference requires zero vertical commands.')
+        if not torch.any(fresh):
+            return
         changed = ids[fresh]
         if torch.any(time < self._last_t[changed] - 1e-9):
             raise ValueError('New plan predates the current reference.')
-        self._anchor[changed, :2] = p[fresh, :2]
+        self._anchor[changed, :self.dimensions] = p[fresh, :self.dimensions]
         self._velocity[changed] = v[fresh]
         self._plan_time[changed] = time
         self._plan_ids[changed] = plan_id

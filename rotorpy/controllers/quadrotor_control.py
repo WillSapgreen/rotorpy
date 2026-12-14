@@ -248,7 +248,8 @@ class BatchedSE3Control(object):
                 raise ValueError('acceleration must have full-batch shape (num_drones, 3).')
             net_acceleration = acceleration[idxs].to(device=self.device, dtype=torch.float64)
         F_des = self.params.mass[idxs] * (
-            net_acceleration + torch.tensor([0, 0, self.params.g], device=self.device))
+            net_acceleration + torch.tensor([0, 0, self.params.g],
+                                            device=self.device, dtype=net_acceleration.dtype))
 
 
         R = roma.unitquat_to_rotmat(states['q'][idxs]).double()

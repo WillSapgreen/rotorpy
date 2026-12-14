@@ -148,3 +148,25 @@ def test_comparison_rejects_incomplete_or_invalid_outputs(parity_tools, comparis
         values['misspelled_field'] = 1.
     savemat(py / 'python_paper.mat', values)
     assert compare.compare_directories(py, ml, group='mpc')
+
+
+@pytest.mark.parametrize('limit', [None, 0.15])
+def test_xyz_mpc_axis_permutation_and_vertical_tracking(limit):
+    mpc = LowLevelMPC(0.05, MPCSettings(Nh=4, gamma=1.5, u_max=limit))
+    p = np.array([[0.3, -0.2, 0.7], [-0.1, 0.5, -0.6]])
+    v = np.array([[0.1, 0., -0.2], [0.2, -0.1, 0.3]])
+    target_v = np.array([[0., 0., 0.8], [0., 0., -0.9]])
+    zero = np.zeros_like(p)
+    u, count = mpc.control(p, v, zero, target_v, zero)
+    permutation = [2, 0, 1]
+    shuffled, shuffled_count = mpc.control(p[:, permutation], v[:, permutation], zero,
+                                          target_v[:, permutation], zero)
+    np.testing.assert_allclose(shuffled, u[:, permutation], atol=1e-11)
+    assert count == shuffled_count
+    assert np.max(np.abs(u[:, 2])) > 0
+    if limit is not None:
+        assert np.max(np.abs(u)) <= limit + 1e-12
+        assert count > 0
+    # An exact moving XYZ reference remains a zero-acceleration equilibrium.
+    equilibrium, _ = mpc.control(p, target_v, p, target_v, zero)
+    np.testing.assert_allclose(equilibrium, 0., atol=1e-12)

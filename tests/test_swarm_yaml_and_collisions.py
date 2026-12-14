@@ -156,3 +156,70 @@ def test_mpc_period_must_align_with_physics_and_planning(demo, tmp_path, period)
     config.write_text(f'doot:\n  algorithm: wendland\nmpc:\n  enabled: true\n  update_period: {period}\n')
     with pytest.raises(SystemExit):
         demo.parse_args(['--config', str(config)])
+
+
+def test_3d_yaml_sampling_and_clearance(demo):
+    from rotorpy.world import World
+    config = demo.parse_args(['--config', str(EXAMPLES / 'configs/basic_usage_wendland_mpc_3d.yaml')]).settings
+    world = World.from_file(config['common']['world_file'])
+    common = config['common']
+    first = demo.sample_swarm_geometry(common, world, np.random.default_rng(common['seed']))
+    second = demo.sample_swarm_geometry(common, world, np.random.default_rng(common['seed']))
+    means, targets, positions = first
+    for a, b in zip(first, second):
+        np.testing.assert_array_equal(a, b)
+    assert means.shape == (common['num_gmm_components'], 3)
+    assert targets.shape == (common['num_samples'], 3)
+    assert np.ptp(targets[:, 2]) > 0.1
+    assert np.linalg.matrix_rank(positions - positions.mean(axis=0)) == 3
+    distances = demo.boundary_clearance(positions, demo.get_world_extents(world))
+    assert distances.min() >= common['initial']['boundary_clearance']
+    coord = demo.build_doot_coordinator(config, world, means, torch.as_tensor(targets))
+    assert coord.grid.dimensions == 3
+    assert coord.grid.shape == (32, 32, 20)
+    common['initial']['boundary_clearance'] = 10.
+    with pytest.raises(ValueError, match='sampling volume'):
+        demo.sample_swarm_geometry(common, world, np.random.default_rng(0))
+
+
+@pytest.mark.parametrize('section,key,value', [
+    ('common', 'dimensions', True),
+    ('common', 'dimensions', 4),
+    ('initial', 'mean_xyz', [0, 0]),
+    ('initial', 'variance_xyz', [1, 1, 0]),
+    ('initial', 'boundary_clearance', -1),
+    ('target', 'variance', [1, 1]),
+    ('target', 'center_min', -1),
+    ('wendland', 'grid_resolution', [10, 10]),
+    ('wendland', 'integral_chunk_size', 0),
+])
+def test_invalid_3d_configuration(demo, section, key, value):
+    config = demo.parse_args(['--config', str(EXAMPLES / 'configs/basic_usage_wendland_mpc_3d.yaml')]).settings
+    if section == 'common':
+        config['common'][key] = value
+    elif section == 'wendland':
+        config['doot']['wendland'][key] = value
+    else:
+        config['common'][section][key] = value
+    with pytest.raises(ValueError):
+        demo.validate_config(config)
+
+
+def test_exit_report_uses_last_simulated_state_and_signed_face(demo, tmp_path):
+    import csv
+    from rotorpy.world import World
+    # Agent 0 exits at .1 s; the common clock continues to .2 s.
+    positions = np.array([[[0., 0., 1.], [0., 0., 1.]],
+                          [[1.1, 0., 1.], [0., 0., 1.]],
+                          [[np.nan]*3, [0., 0., 1.]]])
+    result = dict(state={'x': positions}, time=np.repeat([[0.], [.1], [.2]], 2, axis=1),
+                  exit_timesteps=np.array([2, 3]), exits=[ExitStatus.COLLISION, ExitStatus.TIMEOUT])
+    path = tmp_path / 'exits.csv'
+    demo.save_exit_diagnostics(result, World.empty([-1, 1, -1, 1, 0, 2]), path)
+    with path.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert float(rows[0]['exit_time']) == pytest.approx(.1)
+    assert float(rows[0]['exit_x']) == pytest.approx(1.1)
+    assert float(rows[0]['exit_center_clearance']) == pytest.approx(-.1)
+    assert rows[0]['outside_faces'] == 'xmax'
+    assert rows[1]['outside_faces'] == ''

@@ -1,4 +1,4 @@
-"""RotorPy coordinator adapter for the planar Wendland DOOT planner.
+"""RotorPy coordinator adapter for the 2D/3D Wendland DOOT planner.
 
 The numerical solve currently runs in NumPy on the CPU. Commands are returned
 as torch tensors on the simulation device. Planning is separate from the
@@ -74,10 +74,10 @@ class WendlandDootCoordinator:
         xyz = xyz.detach().cpu().numpy()
         if not np.all(np.isfinite(xyz)):
             raise ValueError('Coordinator positions must be finite.')
-        positions = xyz[:, :2]
+        positions = xyz[:, :self.grid.dimensions]
         velocity = self.planner.step(positions, self.rho_target)
-        self._vel_cmds[:, :2] = torch.as_tensor(velocity, dtype=self.dtype, device=self.device)
-        self._vel_cmds[:, 2] = 0.0
+        self._vel_cmds.zero_()
+        self._vel_cmds[:, :self.grid.dimensions] = torch.as_tensor(velocity, dtype=self.dtype, device=self.device)
         self._plan = dict(plan_id=len(self.history), time=t,
                           positions=torch.as_tensor(xyz, device=self.device, dtype=self.dtype).clone(),
                           velocity=self._vel_cmds.clone())
@@ -99,6 +99,10 @@ class WendlandDootCoordinator:
             return
         values = {key: np.asarray([row[key] for row in self.history])
                   for key in self.history[0]}
-        np.savez_compressed(path, grid_x=self.grid.x, grid_y=self.grid.y,
+        if self.grid.dimensions == 3:
+            values["grid_z"] = self.grid.z
+        np.savez_compressed(path, dimensions=self.grid.dimensions,
+                            h_agent=self.planner.settings.h_agent,
+                            grid_x=self.grid.x, grid_y=self.grid.y,
                             target_density=self.rho_target, agent_indices=self._idxs,
                             update_period=self.update_period, **values)

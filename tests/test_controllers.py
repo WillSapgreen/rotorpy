@@ -7,6 +7,9 @@ import numpy as np
 import glob
 import os
 import importlib
+import importlib.util
+
+import pytest
 
 # The expected signature for the `update` method
 EXPECTED_UPDATE_SIGNATURE = {
@@ -39,28 +42,24 @@ def check_update_signature(class_obj):
     # Get the parameter names and return type
     params = list(signature.parameters.keys())  # Get parameter names as a list
 
-# Test case to check all controllers adhere to input requirement. 
-def test_controllers_update_method():
+# Discover each module separately so an optional controller cannot skip core checks.
+CONTROLLER_MODULES = sorted(
+    os.path.basename(path)[:-3]
+    for path in glob.glob(os.path.join(os.path.dirname(__file__), '..', 'rotorpy', 'controllers', '*.py'))
+    if os.path.basename(path) != '__init__.py'
+)
 
-    # Import all controllers from the controllers module
-    controller_files = glob.glob(os.path.join(os.path.dirname(__file__), '..', 'rotorpy', 'controllers', '*.py'))
-    controller_objects = []
-    print("\n")
-    for file in controller_files:
-        controller_name = os.path.basename(file)[:-3]  # Remove '.py' extension
-        if controller_name != '__init__': # Ignore the __init__.py file
-            print(f"Importing controller classes from {controller_name}")
-            controller_module = importlib.import_module(f"rotorpy.controllers.{controller_name}")  # Import the module
-            controller_classes = inspect.getmembers(controller_module, inspect.isclass)            # Get all classes in the module
 
-            # Ignore any dependency classes in the controllers module
-            controller_objects.extend([controller_class for controller_class in controller_classes if controller_class[1].__module__ == f"rotorpy.controllers.{controller_name}"])
+@pytest.mark.parametrize('controller_name', CONTROLLER_MODULES)
+def test_controllers_update_method(controller_name):
+    if controller_name == 'raptor' and importlib.util.find_spec('foundation_policy') is None:
+        pytest.skip('Raptor requires the optional foundation-policy package.')
+    module_name = f"rotorpy.controllers.{controller_name}"
+    controller_module = importlib.import_module(module_name)
+    for _, controller_class in inspect.getmembers(controller_module, inspect.isclass):
+        if controller_class.__module__ == module_name and hasattr(controller_class, 'update'):
+            check_update_signature(controller_class)
 
-    # Iterate over all imported classes from the controllers module
-    for controller_class in controller_objects:
-        print(f"Checking {controller_class[0]} input signatures...")
-        if hasattr(controller_class[1], 'update'):  # Check only classes with an 'update' method
-            check_update_signature(controller_class[1])
 
 # Specifically test SE3Control class for both input and output signatures. 
 def test_se3_control():

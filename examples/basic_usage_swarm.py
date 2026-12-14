@@ -1,13 +1,14 @@
 """
 basic_usage_swarm.py
 Run a single-vehicle trajectory or DOOT swarm from common/doot/cbf/mpc YAML sections.
-Existing CLI arguments override YAML settings. Planar MPC is optional for Wendland DOOT.
+Existing CLI arguments override YAML settings. XY or XYZ MPC is optional for Wendland DOOT.
 """
 
 
 import os
 import csv
 import argparse
+import json
 from pathlib import Path
 from swarm_configuration import load_config, validate_config, neighbor_count
 import numpy as np
@@ -137,6 +138,97 @@ def sample_gmm_targets_xy_in_bounds(
             out = np.vstack([out, batch[ok]])
 
     return out[:num_samples, :]
+
+
+def sample_box_gmm(rng, num, means, variance, lower, upper, batch_size=4096):
+    """Bounded rejection sampling for a volumetric equal-weight GMM."""
+    means, variance, lower, upper = [np.asarray(v, dtype=float)
+                                    for v in (means, variance, lower, upper)]
+    dimensions = len(lower)
+    if (means.ndim != 2 or means.shape[1] != dimensions or len(means) == 0
+            or variance.shape != (dimensions,) or upper.shape != lower.shape
+            or not all(np.isfinite(a).all() for a in (means, variance, lower, upper))
+            or np.any(variance <= 0) or np.any(upper <= lower)):
+        raise ValueError("Invalid Gaussian sampling box or parameters.")
+    accepted, count = [], 0
+    for _ in range(1000):
+        ids = rng.integers(len(means), size=batch_size)
+        points = means[ids] + rng.standard_normal((batch_size, dimensions)) * np.sqrt(variance)
+        points = points[np.all((points >= lower) & (points <= upper), axis=1)]
+        accepted.append(points)
+        count += len(points)
+        if count >= num:
+            return np.concatenate(accepted)[:num]
+    raise ValueError("Too few samples inside the world; adjust the sampling mean/variance or clearance.")
+
+
+def sample_swarm_geometry(common, world, rng):
+    """Return GMM centers, display samples (XYZ), and initial vehicle positions."""
+    bounds = get_world_extents(world).reshape(3, 2)
+    dimensions = common["dimensions"]
+    target, initial = common["target"], common["initial"]
+    clearance = initial["boundary_clearance"]
+    lower, upper = bounds[:, 0] + clearance, bounds[:, 1] - clearance
+    if np.any(lower >= upper):
+        raise ValueError("initial.boundary_clearance leaves no sampling volume.")
+    lo, hi = np.asarray(target["center_min"]), np.asarray(target["center_max"])
+    means = (hi - lo) * rng.random((common["num_gmm_components"], dimensions)) + lo
+    if dimensions == 3:
+        if np.any(lo < bounds[:, 0]) or np.any(hi > bounds[:, 1]):
+            raise ValueError("3D target center ranges must lie within the world bounds.")
+        targets = sample_box_gmm(rng, common["num_samples"], means, target["variance"],
+                                 bounds[:, 0], bounds[:, 1])
+        positions = sample_box_gmm(rng, common["num_vehicles"], [initial["mean_xyz"]],
+                                   initial["variance_xyz"], lower, upper)
+    else:
+        # Keep the existing random draw order and 2D sampling implementation.
+        samples = sample_gmm_targets_xy_in_bounds(
+            rng, common["num_samples"], common["num_gmm_components"], means,
+            np.sqrt(target["variance"]), *bounds[:2].ravel())
+        xy = rejection_sample_xy(rng, common["num_vehicles"], np.asarray(initial["mean_xy"]),
+                                  np.sqrt(initial["variance_xy"]),
+                                  lower[0], upper[0], lower[1], upper[1])
+        if not lower[2] <= initial["altitude"] <= upper[2]:
+            raise ValueError("Initial altitude violates world bounds or initial clearance.")
+        targets = np.column_stack((samples, np.full(len(samples), target["altitude"])))
+        positions = np.column_stack((xy, np.full(len(xy), initial["altitude"])))
+    return means, targets, positions
+
+
+def boundary_clearance(points, extents):
+    """Signed center-to-face distances ordered xmin/xmax/ymin/ymax/zmin/zmax."""
+    p = np.asarray(points, dtype=float)
+    bounds = np.asarray(extents, dtype=float).reshape(3, 2)
+    return np.stack((p - bounds[:, 0], bounds[:, 1] - p), axis=-1).reshape(p.shape[:-1] + (6,))
+
+
+def save_exit_diagnostics(results, world, path):
+    """Record last simulated states; the padded common time is not an exit time."""
+    from rotorpy.simulate import ExitStatus
+    positions = np.asarray(results["state"]["x"])
+    times = np.asarray(results["time"])
+    bounds = get_world_extents(world)
+    faces = np.array(["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"])
+    rows = []
+    for i, stop in enumerate(np.asarray(results["exit_timesteps"], dtype=int)):
+        if not 1 <= stop <= len(positions):
+            raise ValueError(f"Invalid exit timestep for agent {i}: {stop}")
+        position = positions[stop - 1, i]
+        distance = boundary_clearance(position, bounds)
+        status = results["exits"][i]
+        rows.append([i, times[stop - 1, i], *position,
+                     boundary_clearance(positions[0, i], bounds).min(), distance.min(),
+                     "|".join(faces[distance < 0]), status.value])
+    with open(path, "w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["agent", "exit_time", "exit_x", "exit_y", "exit_z",
+                         "initial_center_clearance", "exit_center_clearance",
+                         "outside_faces", "exit_status"])
+        writer.writerows(rows)
+    failures = sum(status not in (ExitStatus.TIMEOUT, ExitStatus.COMPLETE) for status in results["exits"])
+    outside = sum(bool(row[-2]) for row in rows)
+    print(f"Exits: {failures}/{len(rows)} safety failures; {outside} last positions outside world bounds. "
+          f"Details: {path}")
 
 
 def convert_params_to_batched(all_params, device='cpu'):
@@ -318,12 +410,12 @@ def write_basic_usage_swarm_3d_video(
     except Exception:
         pass
 
-    # Target samples at z=0
+    # Accept XYZ targets; a two-column caller retains the historical z=0 display.
     if samples_xy is not None and len(samples_xy) > 0:
         ax.scatter(
             samples_xy[:, 0],
             samples_xy[:, 1],
-            np.zeros((samples_xy.shape[0],), dtype=float),
+            samples_xy[:, 2] if samples_xy.shape[1] == 3 else np.zeros(len(samples_xy)),
             s=60,
             c="k",
             alpha=0.45,
@@ -415,9 +507,8 @@ def save_swarm_animation(results, output_folder, output_name, world, target_posi
 
     Parameters
     ----------
-    target_positions_xy : (K, 2) array or None
-        XY positions of targets. If provided, they are rendered as semi-transparent
-        3D pyramids at z=0 throughout the animation.
+    target_positions_xy : (K, 2) or (K, 3) array or None
+        Targets rendered at their supplied altitude; two-column inputs use z=0.
 
     Stopped agents remain at their final pose for display only; raw results
     retain their post-exit padding.
@@ -450,12 +541,12 @@ def save_swarm_animation(results, output_folder, output_name, world, target_posi
     times = np.asarray(results["time"], dtype=float)  # (T, B)
     time_vec = times[:, 0]  # (T,)
 
-    # Build (K, 3) target array at z=0
+    # Preserve supplied target altitude in the animation.
     targets_3d = None
     if target_positions_xy is not None:
         targets_np = np.asarray(target_positions_xy, dtype=float)  # (K, 2)
         targets_3d = np.zeros((targets_np.shape[0], 3), dtype=float)
-        targets_3d[:, :2] = targets_np
+        targets_3d[:, :targets_np.shape[1]] = targets_np
 
     animation_filename = output_name + "_animation.mp4"
 
@@ -580,7 +671,7 @@ def parse_args(argv=None):
                         help="Force CPU even if CUDA is available")
 
     parser.add_argument("--use-mpc", action=argparse.BooleanOptionalAction,
-                        help="Enable or disable planar MPC tracking for Wendland DOOT")
+                        help="Enable or disable MPC tracking for Wendland DOOT")
 
     # --- CBF options ---
     parser.add_argument("--use-cbf", action=argparse.BooleanOptionalAction,
@@ -753,14 +844,16 @@ def build_doot_coordinator(config, world, component_means, targeted_positions):
     from rotorpy.coordinators.wendland_doot import DootSettings, Grid, gmm_target
     from rotorpy.coordinators.wendland_doot_coordinator import WendlandDootCoordinator
 
-    xmin, xmax, ymin, ymax, _, _ = get_world_extents(world)
+    dimensions = config["common"]["dimensions"]
+    bounds = get_world_extents(world).reshape(3, 2)[:dimensions]
     w = doot["wendland"]
-    grid = Grid(np.linspace(xmin, xmax, w["grid_resolution"]),
-                np.linspace(ymin, ymax, w["grid_resolution"]))
+    resolution = w["grid_resolution"]
+    resolution = [resolution] * dimensions if isinstance(resolution, int) else resolution
+    grid = Grid(*[np.linspace(lo, hi, n) for (lo, hi), n in zip(bounds, resolution)])
     density = gmm_target(grid, component_means, config["common"]["target"]["variance"])
     settings = DootSettings(**{k: v for k, v in w.items() if k != "grid_resolution"})
     print(f"Wendland DOOT: CPU float64 solve every {doot['update_period']:g} s; "
-          f"grid={w['grid_resolution']}x{w['grid_resolution']}, terminal={w['terminal']}")
+          f"dimensions={dimensions}, grid={resolution}, terminal={w['terminal']}")
     return WendlandDootCoordinator(
         grid=grid, rho_target=density, settings=settings, idxs=idxs,
         update_period=doot["update_period"],
@@ -769,7 +862,7 @@ def build_doot_coordinator(config, world, component_means, targeted_positions):
 
 
 def build_tracking_pipeline(config, batch_params, init_positions, device):
-    """Select filtering + SE3 or planar MPC + altitude/attitude control."""
+    """Select filtering + SE3 or MPC acceleration followed by attitude control."""
     common = config["common"]
     num_vehicles = len(init_positions["x"])
     dtype = torch.float64
@@ -784,6 +877,7 @@ def build_tracking_pipeline(config, batch_params, init_positions, device):
         kp_pos=kp_pos, kd_pos=kd_pos,
         kp_att=kp_att, kd_att=kd_att)
 
+    reference_kwargs = {}
     reference_type = BatchedVelocityReference
     if config["mpc"]["enabled"]:
         from rotorpy.controllers.low_level_mpc import MPCSettings
@@ -791,26 +885,42 @@ def build_tracking_pipeline(config, batch_params, init_positions, device):
         from rotorpy.trajectories.ramp_reference import BatchedRampReference
         m = config["mpc"]
         settings = MPCSettings(**{key: m[key] for key in ("Q_x", "Q_u", "Nh", "gamma", "u_max")})
-        batched_controller = BatchedMPCTrackingControl(batched_controller, m["update_period"], settings)
+        batched_controller = BatchedMPCTrackingControl(
+            batched_controller, m["update_period"], settings, dimensions=common["dimensions"])
+        reference_kwargs["dimensions"] = common["dimensions"]
         reference_type = BatchedRampReference
-        print(f"Planar MPC: CPU float64 solve every {m['update_period']:g} s; "
-              "altitude and attitude control at the simulation rate")
+        controlled_axes = "XYZ" if common["dimensions"] == 3 else "XY with separate altitude PD"
+        print(f"MPC ({controlled_axes}): CPU float64 solve every {m['update_period']:g} s; "
+              "attitude control at the simulation rate")
     batched_trajectory = reference_type(
         init_pos=init_positions["x"], init_yaw=common["trajectory"]["init_yaw"], init_time=0.,
         yaw_mode=common["trajectory"]["yaw_mode"],
-        yaw_speed_eps=common["trajectory"]["yaw_speed_eps"],
+        yaw_speed_eps=common["trajectory"]["yaw_speed_eps"], **reference_kwargs,
     )
     if hasattr(batched_trajectory, "set_vel_cmd"):
         batched_trajectory.set_vel_cmd(torch.zeros_like(init_positions["x"]))
     return batched_controller, batched_trajectory
 
 
-def save_tracking_diagnostics(results, coordinator, controller, path):
-    """Save comparable raw planar tracking signals for both Wendland pipelines.
+def comparison_metadata(config, world):
+    """Capture model and experiment settings while excluding output-only choices."""
+    from copy import deepcopy
+    metadata = deepcopy(config)
+    for key in ("output_name", "output_folder", "world_file", "elev", "azim", "headless",
+                "no_3d_video", "no_animation", "no_per_agent_plots", "plot", "verbose", "animate_wind"):
+        metadata["common"].pop(key, None)
+    metadata["mpc"].pop("enabled")
+    metadata["world"] = world.world
+    metadata["vehicle"] = quad_params
+    return json.dumps(metadata, sort_keys=True,
+                      default=lambda v: v.tolist() if isinstance(v, np.ndarray) else v.item())
 
-    cmd_acceleration_xy is requested net acceleration, not realized vehicle
-    acceleration or physical power. Post-exit samples remain NaN. The matching
-    target grid/density is saved separately in wendland_plans.npz.
+
+def save_tracking_diagnostics(results, coordinator, controller, path, config=None, world=None):
+    """Save actual XYZ states and requested net accelerations before output rendering.
+
+    Gravity is removed from SE3's mass-normalized thrust. These commands are not
+    realized accelerations or physical power. Post-exit samples remain NaN.
     """
     times = np.asarray(results["time"])
     positions = np.asarray(results["state"]["x"])
@@ -821,18 +931,28 @@ def save_tracking_diagnostics(results, coordinator, controller, path):
     if np.any(slots < 0):
         raise ValueError("Tracking samples precede the initial plan.")
     commands = np.asarray([row["velocity"] for row in coordinator.history])[slots]
-    nominal = np.full(positions.shape[:2] + (2,), np.nan)
-    nominal[:, coordinator.get_indices(), :] = commands
-    nominal[~np.isfinite(positions[..., :2]).all(axis=-1)] = np.nan
+    dimensions = coordinator.grid.dimensions
+    nominal = np.zeros_like(positions)
+    nominal[:, coordinator.get_indices(), :dimensions] = commands
+    valid = np.isfinite(positions).all(axis=-1)
+    nominal[~valid] = np.nan
+    acceleration = np.array(results["control"]["cmd_acc"], dtype=float, copy=True)
+    se3 = getattr(controller, "attitude_controller", controller)
+    gravity = float(se3.params.g) if hasattr(se3, "params") else 9.81
+    acceleration[..., 2] -= gravity
+    acceleration[~valid] = np.nan
     values = dict(
-        time=times, position=positions, velocity=np.asarray(results["state"]["v"]),
-        nominal_velocity_xy=nominal, reference_position=np.asarray(results["flat"]["x"]),
+        dimensions=dimensions, time=times, position=positions,
+        velocity=np.asarray(results["state"]["v"]), nominal_velocity=nominal,
+        nominal_velocity_xy=nominal[..., :2], reference_position=np.asarray(results["flat"]["x"]),
         reference_velocity=np.asarray(results["flat"]["x_dot"]),
-        cmd_acceleration_xy=np.asarray(results["control"]["cmd_acc"])[..., :2],
+        cmd_acceleration=acceleration, cmd_acceleration_xy=acceleration[..., :2],
         exit_timesteps=np.asarray(results["exit_timesteps"]),
         exit_status=np.asarray([status.value for status in results["exits"]]),
         tracking_mode="mpc" if hasattr(controller, "mpc") else "velocity_filter",
     )
+    if config is not None and world is not None:
+        values["comparison_metadata"] = comparison_metadata(config, world)
     for key in ("mpc_acceleration", "mpc_updated"):
         if key in results["control"]:
             values[key] = np.asarray(results["control"][key])
@@ -917,63 +1037,18 @@ def run_world(args):
     # ------------------------------------------------------------
     # Construct the target positions
     # ------------------------------------------------------------
-    # Component centers in [-4, 4] for each axis
-    target = common["target"]
-    mean_des = (target["center_max"] - target["center_min"]) * rng.random((num_gmm_components, 2)) + target["center_min"]
-
-    # Component covariance diag([0.25, 0.25]) => std = [0.5, 0.5]
-    var_des = np.asarray(target["variance"], dtype=float)
-    std_des = np.sqrt(var_des)
-
-    # Generate the target position via Gaussian mixture model
-    samples_xy = sample_gmm_targets_xy_in_bounds(
-        rng=rng,
-        num_samples=num_samples,
-        num_gmm_components=num_gmm_components,
-        mean_des=mean_des,
-        std_des=std_des,
-        x_min=x_min,
-        x_max=x_max,
-        y_min=y_min,
-        y_max=y_max,
-    )
-
-    # Initialize the targeted_positions (z=0)
-    targets = torch.zeros((num_samples, 3), device=device, dtype=dtype)
-    targets[:, 0] = torch.as_tensor(samples_xy[:, 0], device=device, dtype=dtype)
-    targets[:, 1] = torch.as_tensor(samples_xy[:, 1], device=device, dtype=dtype)
-    targets[:, 2] = target["altitude"]
-    targeted_positions_tensor = targets
-
+    if seed is not None and config["doot"]["algorithm"] == "wendland":
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+    mean_des, samples_xyz, positions_xyz = sample_swarm_geometry(common, world, rng)
+    samples_xy = samples_xyz[:, :2]
+    targeted_positions_tensor = torch.as_tensor(samples_xyz, device=device, dtype=dtype)
     coordinator = build_doot_coordinator(config, world, mean_des, targeted_positions_tensor)
-
-    # ------------------------------------------------------------
-    # Construct the vehicle initial positions
-    # ------------------------------------------------------------
-    # Agent init (ut02-style): N([5,5], diag([2,6])) with z=0, rejection-sampled inside world extents
     initial = common["initial"]
-    mean_init_xy = np.asarray(initial["mean_xy"], dtype=float)
-    std_init_xy = np.sqrt(np.asarray(initial["variance_xy"], dtype=float))
-
-    pos_init_xy = rejection_sample_xy(
-        rng=rng,
-        num=num_vehicles,
-        mean_xy=mean_init_xy,
-        std_xy=std_init_xy,
-        x_min=x_min,
-        x_max=x_max,
-        y_min=y_min,
-        y_max=y_max,
-    )
-
-    # Build RotorPy initial-state dicts (z fixed at 0)
     init_rotor_speed = initial["rotor_speed"]
-
-    # positions (num_vehicles,3) torch
-    x_init = torch.zeros((num_vehicles, 3), device=device, dtype=dtype)
-    x_init[:, 0] = torch.as_tensor(pos_init_xy[:, 0], device=device, dtype=dtype)
-    x_init[:, 1] = torch.as_tensor(pos_init_xy[:, 1], device=device, dtype=dtype)
-    x_init[:, 2] = initial["altitude"]
+    x_init = torch.as_tensor(positions_xyz, device=device, dtype=dtype)
+    initial_clearance = boundary_clearance(positions_xyz, extents).min()
+    print(f"Minimum initial center-to-boundary clearance: {initial_clearance:.6g} m")
 
     init_positions = {
         "x": x_init,
@@ -1076,10 +1151,11 @@ def run_world(args):
 
     t1 = time.perf_counter()
     print(f"Finish simulation in {t1 - t0:.3f} seconds")
+    save_exit_diagnostics(results, world, os.path.join(output_folder, "exit_diagnostics.csv"))
     if coordinator is not None and config["doot"]["algorithm"] == "wendland":
         coordinator.save_diagnostics(os.path.join(output_folder, "wendland_plans.npz"))
         save_tracking_diagnostics(results, coordinator, batched_controller,
-                                  os.path.join(output_folder, "tracking_diagnostics.npz"))
+                                  os.path.join(output_folder, "tracking_diagnostics.npz"), config=config, world=world)
         if coordinator.history:
             peak = max(row["max_speed"] for row in coordinator.history)
             violation = max(row["constraint_violation"] for row in coordinator.history)
@@ -1118,7 +1194,7 @@ def run_world(args):
         write_basic_usage_swarm_3d_video(
             results, vis_output_path_3d,
             x_min, x_max, y_min, y_max, z_min, z_max,
-            num_vehicles, samples_xy, rng,
+            num_vehicles, samples_xyz, rng,
             elev=args.elev, azim=args.azim,
             fps=60,
         )
@@ -1134,7 +1210,7 @@ def run_world(args):
         t0 = time.perf_counter()
 
         save_swarm_animation(results, output_folder, output_name, world,
-                              target_positions_xy=samples_xy,
+                              target_positions_xy=samples_xyz,
                               animate_wind=common["animate_wind"])
 
         t1 = time.perf_counter()

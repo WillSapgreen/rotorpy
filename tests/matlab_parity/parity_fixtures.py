@@ -98,6 +98,8 @@ def builtin_fixtures():
 
 def replay_fixture(npz_path, config_path):
     data = np.load(npz_path)
+    if data["positions"].shape[-1] != 2 or "grid_z" in data:
+        raise ValueError("MATLAB planner replay is 2D only; 3D numerical tests run in Python.")
     settings = DootSettings()
     if config_path is None:
         print("WARNING replay uses DootSettings defaults; pass --config resolved_config.yaml to confirm them.")

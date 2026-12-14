@@ -27,9 +27,12 @@ def load_fixture(path):
 
     kwargs = {}
     for f in fields(DootSettings):
+        # Chunk size is a Python execution setting absent from the original MATLAB fixtures.
+        if f.name == "integral_chunk_size" and f.name not in raw:
+            continue
         if f.name == "terminal":
             kwargs[f.name] = text(f.name)
-        elif f.name == "pd_iters":
+        elif f.name in ("pd_iters", "integral_chunk_size"):
             kwargs[f.name] = int(round(scalar(f.name)))
         else:
             kwargs[f.name] = scalar(f.name)
